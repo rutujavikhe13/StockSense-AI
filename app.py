@@ -1,9 +1,23 @@
 
-import streamlit as st
+import math
+from datetime import date
+
 import pandas as pd
-import database as db
 import plotly.express as px
-from datetime import date, timedelta
+import streamlit as st
+
+from database import (
+    add_product,
+    get_products,
+    delete_product,
+    record_sale,
+    get_sales,
+    get_product_sales,
+    get_total_sales_quantity
+)
+
+
+# ---------------- PAGE CONFIGURATION ----------------
 
 st.set_page_config(
     page_title="StockSense AI",
@@ -11,391 +25,614 @@ st.set_page_config(
     layout="wide"
 )
 
-st.title("📦 StockSense AI")
-st.caption("Smart Inventory & Demand Prediction System")
 
-st.sidebar.title("Navigation")
+# ---------------- HELPER FUNCTIONS ----------------
+
+def money(value):
+    return f"₹{value:,.2f}"
+
+
+def load_products():
+    return get_products()
+
+
+def product_dataframe(products):
+    return pd.DataFrame(
+        products,
+        columns=[
+            "ID",
+            "Product",
+            "Category",
+            "Quantity",
+            "Price",
+            "Minimum Stock"
+        ]
+    )
+
+
+def get_forecast(product):
+    product_id, name, category, quantity, price, min_stock = product
+
+    sales = get_product_sales(product_id)
+
+    total_demand = sum(row[1] for row in sales)
+
+    # Require at least one recorded sale for a basic estimate.
+    if not sales or total_demand == 0:
+        return {
+            "product": name,
+            "stock": quantity,
+            "demand": None,
+            "reorder": 0,
+            "risk": "INSUFFICIENT DATA",
+            "reason": "No recent sales data is available."
+        }
+
+    # Baseline: recent 7-day sales are used as the next 7-day estimate.
+    estimated_demand = total_demand
+
+    # Maintain a basic safety-stock buffer.
+    safety_stock = max(
+        min_stock,
+        math.ceil(estimated_demand * 0.20)
+    )
+
+    suggested_reorder = max(
+        0,
+        estimated_demand + safety_stock - quantity
+    )
+
+    if quantity < estimated_demand:
+        risk = "HIGH"
+        reason = "Current stock may not cover estimated demand."
+    elif quantity < estimated_demand + safety_stock:
+        risk = "MEDIUM"
+        reason = "Stock covers estimated demand but has a low buffer."
+    else:
+        risk = "LOW"
+        reason = "Current stock is sufficient for estimated demand."
+
+    return {
+        "product": name,
+        "stock": quantity,
+        "demand": estimated_demand,
+        "reorder": suggested_reorder,
+        "risk": risk,
+        "reason": reason
+    }
+
+
+def show_empty_message(message):
+    st.info(message)
+
+
+# ---------------- SIDEBAR ----------------
+
+st.sidebar.title("📦 StockSense AI")
+st.sidebar.caption("Smart Inventory & Demand Prediction")
 
 page = st.sidebar.radio(
-    "Choose Section",
-    ["Dashboard", "Inventory", "Sales", "Demand Prediction", "Reports"]
+    "Navigation",
+    [
+        "Dashboard",
+        "Inventory",
+        "Sales",
+        "Demand Prediction",
+        "Reports"
+    ]
 )
 
-products = db.get_products()
-sales = db.get_sales()
+st.sidebar.divider()
+st.sidebar.caption("Inventory management system")
 
-# DASHBOARD
+
+# ---------------- LOAD DATA ----------------
+
+try:
+    products = load_products()
+    sales = get_sales()
+except Exception as error:
+    st.error("Unable to load database information.")
+    st.exception(error)
+    st.stop()
+
+
+# ---------------- DASHBOARD ----------------
+
 if page == "Dashboard":
 
-    st.header("📊 Business Dashboard")
+    st.title("📊 Dashboard")
+    st.write("Overview of your inventory and sales performance.")
 
     total_products = len(products)
-    total_stock = sum(p[3] for p in products)
-    low_stock = sum(1 for p in products if p[3] <= p[5])
-    total_sales = sum(s[2] for s in sales)
-    inventory_value = sum(p[3] * p[4] for p in products)
 
-    c1, c2, c3, c4 = st.columns(4)
-
-    c1.metric("Total Products", total_products)
-    c2.metric("Units in Stock", total_stock)
-    c3.metric("Low Stock Items", low_stock)
-    c4.metric("Units Sold", total_sales)
-
-    st.metric("Inventory Value", f"₹{inventory_value:,.2f}")
-
-    if products:
-        df = pd.DataFrame(
-            products,
-            columns=["ID", "Product", "Category", "Stock", "Price", "Minimum Stock"]
-        )
-
-        fig = px.bar(
-            df, x="Product", y="Stock",
-            color="Category",
-            title="Current Inventory Levels"
-        )
-
-        st.plotly_chart(fig, use_container_width=True)
-
-    st.subheader("⚠️ Low Stock Alerts")
-
-    alerts = [p for p in products if p[3] <= p[5]]
-
-    if alerts:
-        for p in alerts:
-            st.warning(f"{p[1]}: Only {p[3]} units remaining!")
-    else:
-        st.success("No low-stock products.")
-
-# INVENTORY
-elif page == "Inventory":
-
-    st.header("📦 Inventory Management")
-
-    with st.expander("➕ Add New Product", expanded=True):
-
-        with st.form("add_product_form"):
-
-            name = st.text_input("Product Name")
-
-            category = st.selectbox(
-                "Category",
-                ["Food", "Beverages", "Electronics", "Clothing", "Other"]
-            )
-
-            quantity = st.number_input(
-                "Initial Quantity", min_value=0, step=1
-            )
-
-            price = st.number_input(
-                "Price (₹)", min_value=0.0, step=10.0
-            )
-
-            minimum = st.number_input(
-                "Minimum Stock Alert", min_value=0, value=5, step=1
-            )
-
-            submitted = st.form_submit_button("Add Product")
-
-            if submitted:
-
-                if name.strip() and price > 0:
-
-                    db.add_product(
-                        name.strip(), category,
-                        int(quantity), price, int(minimum)
-                    )
-
-                    st.success("Product added successfully!")
-                    st.rerun()
-
-                else:
-                    st.error("Enter a product name and valid price.")
-
-    st.subheader("All Products")
-
-    if products:
-
-        df = pd.DataFrame(
-            products,
-            columns=["ID", "Product", "Category", "Stock", "Price", "Minimum Stock"]
-        )
-
-        st.dataframe(df, use_container_width=True, hide_index=True)
-
-        options = {
-            f"{p[1]} (ID: {p[0]})": p[0] for p in products
-        }
-
-        selected = st.selectbox(
-            "Select product to delete", list(options.keys())
-        )
-
-        if st.button("🗑️ Delete Selected Product"):
-
-            db.delete_product(options[selected])
-            st.success("Product deleted!")
-            st.rerun()
-
-    else:
-        st.info("No products added yet.")
-
-# SALES
-elif page == "Sales":
-
-    st.header("💰 Sales Management")
-
-    if products:
-
-        options = {
-            f"{p[1]} — Available: {p[3]}": p[0]
-            for p in products
-        }
-
-        with st.form("sales_form"):
-
-            selected = st.selectbox(
-                "Select Product", list(options.keys())
-            )
-
-            quantity_sold = st.number_input(
-                "Quantity Sold", min_value=1, step=1
-            )
-
-            submitted = st.form_submit_button("Record Sale")
-
-            if submitted:
-
-                success = db.record_sale(
-                    options[selected], int(quantity_sold)
-                )
-
-                if success:
-                    st.success("Sale recorded and stock updated!")
-                    st.rerun()
-
-                else:
-                    st.error("Not enough stock available.")
-
-    else:
-        st.info("Add products before recording sales.")
-
-    st.subheader("Sales History")
-
-    if sales:
-
-        df = pd.DataFrame(
-            sales,
-            columns=["Sale ID", "Product", "Quantity Sold", "Date"]
-        )
-
-        st.dataframe(df, use_container_width=True, hide_index=True)
-
-    else:
-        st.info("No sales recorded yet.")
-
-# DEMAND PREDICTION
-elif page == "Demand Prediction":
-
-    st.header("🤖 AI Demand Prediction & Reorder Suggestions")
-
-    st.write(
-        "StockSense analyses the last 7 days of recorded sales "
-        "to estimate next week's demand and suggest replenishment."
+    total_units = sum(
+        product[3] for product in products
     )
 
-    st.info(
-        "Forecast method: recent 7-day sales total. "
-        "This assumes similar demand next week; it is not a trained ML model."
+    inventory_value = sum(
+        product[3] * product[4] for product in products
     )
 
-    if products:
+    low_stock_products = [
+        product for product in products
+        if product[3] <= product[5]
+    ]
 
-        today = date.today()
-        seven_days_ago = today - timedelta(days=6)
+    total_sales = get_total_sales_quantity()
 
-        prediction_data = []
+    col1, col2, col3, col4 = st.columns(4)
 
-        for p in products:
+    col1.metric("Total Products", total_products)
+    col2.metric("Total Stock Units", total_units)
+    col3.metric("Low Stock Products", len(low_stock_products))
+    col4.metric("Units Sold", total_sales)
 
-            product_id, name, category, stock, price, minimum = p
+    st.divider()
 
-            product_sales = [
-                s for s in sales
-                if s[1] == name
-                and seven_days_ago <= pd.to_datetime(s[3]).date() <= today
-            ]
+    col1, col2 = st.columns(2)
 
-            weekly_demand = sum(s[2] for s in product_sales)
+    with col1:
+        st.subheader("Inventory Value")
+        st.metric("Total Inventory Value", money(inventory_value))
 
-            # Reorder enough to cover estimated demand
-            # and retain the minimum stock buffer.
-            reorder_quantity = max(
-                0, weekly_demand + minimum - stock
+    with col2:
+        st.subheader("Inventory Status")
+        if total_products:
+            st.metric(
+                "Products Requiring Restock",
+                len(low_stock_products)
             )
+        else:
+            st.metric("Products Requiring Restock", 0)
 
-            if not product_sales:
+    st.divider()
 
-                risk = "Insufficient Data"
-                reason = (
-                    "No sales recorded in the last 7 days. "
-                    "More sales data is needed for a reliable forecast."
-                )
+    st.subheader("Stock by Product")
 
-            elif stock <= minimum:
-
-                risk = "High"
-                reason = "Stock is at or below the minimum stock limit."
-
-            elif stock < weekly_demand:
-
-                risk = "High"
-                reason = "Current stock is below estimated weekly demand."
-
-            elif reorder_quantity > 0:
-
-                risk = "Medium"
-                reason = "Replenishment is recommended to maintain safety stock."
-
-            else:
-
-                risk = "Low"
-                reason = "Current stock covers estimated demand and minimum stock."
-
-            prediction_data.append({
-                "Product": name,
-                "Current Stock": stock,
-                "7-Day Sales": weekly_demand,
-                "Estimated Next 7-Day Demand": weekly_demand,
-                "Suggested Reorder": reorder_quantity,
-                "Risk": risk,
-                "Reason": reason
-            })
-
-        df = pd.DataFrame(prediction_data)
-
-        high = sum(df["Risk"] == "High")
-        medium = sum(df["Risk"] == "Medium")
-        low = sum(df["Risk"] == "Low")
-
-        c1, c2, c3 = st.columns(3)
-
-        c1.metric("High Risk", high)
-        c2.metric("Medium Risk", medium)
-        c3.metric("Low Risk", low)
-
-        st.subheader("📋 Product-wise Recommendations")
-
-        for item in prediction_data:
-
-            with st.container(border=True):
-
-                st.subheader(item["Product"])
-
-                a, b, c = st.columns(3)
-
-                a.metric("Current Stock", item["Current Stock"])
-                b.metric("Estimated Demand", item["Estimated Next 7-Day Demand"])
-                c.metric("Suggested Reorder", item["Suggested Reorder"])
-
-                if item["Risk"] == "High":
-                    st.error("🔴 HIGH RISK")
-
-                elif item["Risk"] == "Medium":
-                    st.warning("🟠 MEDIUM RISK")
-
-                elif item["Risk"] == "Low":
-                    st.success("🟢 LOW RISK")
-
-                else:
-                    st.info("ℹ️ INSUFFICIENT SALES DATA")
-
-                st.write("**Reason:**", item["Reason"])
-
-        st.subheader("📈 Demand Comparison")
-
-        chart_df = df[
-            ["Product", "Current Stock", "Estimated Next 7-Day Demand"]
-        ].melt(
-            id_vars="Product",
-            var_name="Metric",
-            value_name="Quantity"
-        )
+    if products:
+        chart_df = product_dataframe(products)
 
         fig = px.bar(
             chart_df,
             x="Product",
             y="Quantity",
-            color="Metric",
-            barmode="group",
-            title="Current Stock vs Estimated Demand"
+            color="Category",
+            title="Current Product Stock",
+            text="Quantity"
         )
 
         st.plotly_chart(fig, use_container_width=True)
+    else:
+        show_empty_message("Add products to see your inventory dashboard.")
 
-        st.subheader("Download Recommendations")
+    st.subheader("Low Stock Alerts")
 
-        csv = df.to_csv(index=False).encode("utf-8")
-
-        st.download_button(
-            "⬇️ Download Prediction Report",
-            csv,
-            "stocksense_predictions.csv",
-            "text/csv"
+    if low_stock_products:
+        alert_df = pd.DataFrame(
+            [
+                {
+                    "Product": p[1],
+                    "Current Stock": p[3],
+                    "Minimum Stock": p[5]
+                }
+                for p in low_stock_products
+            ]
         )
 
+        st.dataframe(
+            alert_df,
+            use_container_width=True,
+            hide_index=True
+        )
     else:
-        st.info("Add products to generate predictions.")
+        st.success("No products are currently below their minimum stock level.")
 
-# REPORTS
-elif page == "Reports":
 
-    st.header("📈 Business Reports")
+# ---------------- INVENTORY ----------------
+
+elif page == "Inventory":
+
+    st.title("📦 Inventory Management")
+    st.write("Add, view and manage your products.")
+
+    st.subheader("Add New Product")
+
+    with st.form("add_product_form", clear_on_submit=True):
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            name = st.text_input("Product Name")
+            category = st.text_input("Category")
+
+        with col2:
+            quantity = st.number_input(
+                "Initial Quantity",
+                min_value=0,
+                step=1
+            )
+
+            price = st.number_input(
+                "Price (₹)",
+                min_value=0.0,
+                step=1.0
+            )
+
+            min_stock = st.number_input(
+                "Minimum Stock Level",
+                min_value=0,
+                step=1
+            )
+
+        submitted = st.form_submit_button(
+            "Add Product",
+            use_container_width=True
+        )
+
+        if submitted:
+            try:
+                if not name.strip():
+                    st.error("Please enter a product name.")
+                else:
+                    add_product(
+                        name,
+                        category,
+                        int(quantity),
+                        float(price),
+                        int(min_stock)
+                    )
+
+                    st.success("Product added successfully.")
+                    st.rerun()
+
+            except Exception as error:
+                st.error(f"Unable to add product: {error}")
+
+    st.divider()
+
+    st.subheader("Current Inventory")
+
+    if products:
+        inventory_df = product_dataframe(products)
+
+        st.dataframe(
+            inventory_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.subheader("Delete Product")
+
+        product_options = {
+            f"{p[1]} (ID: {p[0]})": p[0]
+            for p in products
+        }
+
+        selected_product = st.selectbox(
+            "Select a product",
+            list(product_options.keys())
+        )
+
+        confirm_delete = st.checkbox(
+            "I understand that deleting this product also deletes its sales history."
+        )
+
+        if st.button("Delete Selected Product", type="secondary"):
+            if not confirm_delete:
+                st.warning("Please confirm before deleting.")
+            else:
+                try:
+                    deleted = delete_product(
+                        product_options[selected_product]
+                    )
+
+                    if deleted:
+                        st.success("Product deleted successfully.")
+                    else:
+                        st.warning("Product was not found.")
+
+                    st.rerun()
+
+                except Exception as error:
+                    st.error(f"Unable to delete product: {error}")
+
+    else:
+        show_empty_message("No products found. Add your first product above.")
+
+
+# ---------------- SALES ----------------
+
+elif page == "Sales":
+
+    st.title("💰 Sales Management")
+    st.write("Record sales and automatically update inventory.")
 
     if products:
 
-        df = pd.DataFrame(
-            products,
-            columns=["ID", "Product", "Category", "Stock", "Price", "Minimum Stock"]
+        product_options = {
+            f"{p[1]} (Available: {p[3]})": p
+            for p in products
+        }
+
+        st.subheader("Record a Sale")
+
+        with st.form("record_sale_form"):
+
+            selected_label = st.selectbox(
+                "Select Product",
+                list(product_options.keys())
+            )
+
+            selected_product = product_options[selected_label]
+
+            available_stock = selected_product[3]
+
+            sale_quantity = st.number_input(
+                "Sale Quantity",
+                min_value=1,
+                max_value=max(1, available_stock),
+                step=1
+            )
+
+            st.caption(
+                f"Available stock: {available_stock}"
+            )
+
+            submitted = st.form_submit_button(
+                "Record Sale",
+                use_container_width=True
+            )
+
+            if submitted:
+
+                if available_stock < 1:
+                    st.error("This product is out of stock.")
+
+                else:
+                    try:
+                        success = record_sale(
+                            selected_product[0],
+                            int(sale_quantity)
+                        )
+
+                        if success:
+                            st.success("Sale recorded and stock updated.")
+                            st.rerun()
+                        else:
+                            st.error(
+                                "Sale could not be recorded. "
+                                "Check the available stock."
+                            )
+
+                    except Exception as error:
+                        st.error(f"Unable to record sale: {error}")
+
+    else:
+        show_empty_message("Add a product before recording a sale.")
+
+    st.divider()
+
+    st.subheader("Sales History")
+
+    if sales:
+        sales_df = pd.DataFrame(
+            sales,
+            columns=[
+                "Sale ID",
+                "Product",
+                "Quantity Sold",
+                "Sale Date"
+            ]
         )
 
-        st.subheader("Inventory Report")
-        st.dataframe(df, use_container_width=True, hide_index=True)
+        st.dataframe(
+            sales_df,
+            use_container_width=True,
+            hide_index=True
+        )
 
-        csv = df.to_csv(index=False).encode("utf-8")
-
-        st.download_button(
-            "⬇️ Download Inventory CSV",
-            csv,
-            "inventory_report.csv",
-            "text/csv"
+        st.metric(
+            "Total Units Sold",
+            get_total_sales_quantity()
         )
 
     else:
-        st.info("No inventory data available.")
+        show_empty_message("No sales have been recorded yet.")
+
+
+# ---------------- DEMAND PREDICTION ----------------
+
+elif page == "Demand Prediction":
+
+    st.title("🤖 Demand Prediction")
+    st.write(
+        "Estimate upcoming demand using recent sales history "
+        "and identify products that may need restocking."
+    )
+
+    st.info(
+        "Forecast method: Total sales from the previous 7 days "
+        "are used as a baseline estimate for the next 7 days. "
+        "This is a simple sales-based forecasting method, "
+        "not a trained machine-learning model."
+    )
+
+    if products:
+
+        predictions = [
+            get_forecast(product)
+            for product in products
+        ]
+
+        high_risk = sum(
+            1 for p in predictions if p["risk"] == "HIGH"
+        )
+
+        medium_risk = sum(
+            1 for p in predictions if p["risk"] == "MEDIUM"
+        )
+
+        low_risk = sum(
+            1 for p in predictions if p["risk"] == "LOW"
+        )
+
+        insufficient = sum(
+            1 for p in predictions
+            if p["risk"] == "INSUFFICIENT DATA"
+        )
+
+        col1, col2, col3, col4 = st.columns(4)
+
+        col1.metric("High Risk", high_risk)
+        col2.metric("Medium Risk", medium_risk)
+        col3.metric("Low Risk", low_risk)
+        col4.metric("Insufficient Data", insufficient)
+
+        st.divider()
+
+        st.subheader("Product-wise Recommendations")
+
+        prediction_df = pd.DataFrame(predictions)
+
+        prediction_df.columns = [
+            "Product",
+            "Current Stock",
+            "Estimated 7-Day Demand",
+            "Suggested Reorder",
+            "Risk Level",
+            "Reason"
+        ]
+
+        st.dataframe(
+            prediction_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.subheader("Products Requiring Attention")
+
+        attention = [
+            p for p in predictions
+            if p["risk"] in ["HIGH", "MEDIUM"]
+        ]
+
+        if attention:
+            for item in attention:
+                with st.expander(
+                    f"{item['product']} — {item['risk']} RISK"
+                ):
+                    st.write(
+                        f"**Current stock:** {item['stock']}"
+                    )
+
+                    st.write(
+                        f"**Estimated demand:** {item['demand']}"
+                    )
+
+                    st.write(
+                        f"**Suggested reorder:** {item['reorder']}"
+                    )
+
+                    st.write(
+                        f"**Reason:** {item['reason']}"
+                    )
+        else:
+            st.success(
+                "No products currently require high or medium risk attention."
+            )
+
+    else:
+        show_empty_message(
+            "Add products to generate demand predictions."
+        )
+
+
+# ---------------- REPORTS ----------------
+
+elif page == "Reports":
+
+    st.title("📑 Reports")
+    st.write("Download inventory and sales reports.")
+
+    st.subheader("Inventory Report")
+
+    if products:
+
+        inventory_df = product_dataframe(products)
+
+        inventory_df["Inventory Value"] = (
+            inventory_df["Quantity"] * inventory_df["Price"]
+        )
+
+        st.dataframe(
+            inventory_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        inventory_csv = inventory_df.to_csv(
+            index=False
+        ).encode("utf-8")
+
+        st.download_button(
+            label="Download Inventory CSV",
+            data=inventory_csv,
+            file_name="stocksense_inventory_report.csv",
+            mime="text/csv"
+        )
+
+    else:
+        show_empty_message("No inventory data available.")
+
+    st.divider()
+
+    st.subheader("Sales Report")
 
     if sales:
 
-        sdf = pd.DataFrame(
+        sales_df = pd.DataFrame(
             sales,
-            columns=["Sale ID", "Product", "Quantity Sold", "Date"]
+            columns=[
+                "Sale ID",
+                "Product",
+                "Quantity Sold",
+                "Sale Date"
+            ]
         )
 
-        st.subheader("Sales Report")
-        st.dataframe(sdf, use_container_width=True, hide_index=True)
+        st.dataframe(
+            sales_df,
+            use_container_width=True,
+            hide_index=True
+        )
 
-        csv_sales = sdf.to_csv(index=False).encode("utf-8")
+        sales_csv = sales_df.to_csv(
+            index=False
+        ).encode("utf-8")
 
         st.download_button(
-            "⬇️ Download Sales CSV",
-            csv_sales,
-            "sales_report.csv",
-            "text/csv"
+            label="Download Sales CSV",
+            data=sales_csv,
+            file_name="stocksense_sales_report.csv",
+            mime="text/csv"
         )
 
     else:
-        st.info("No sales data available.")
+        show_empty_message("No sales data available.")
 
-st.divider()
-st.caption("StockSense AI | Smart Retail Inventory Management")
+    st.divider()
+
+    st.subheader("Report Summary")
+
+    col1, col2 = st.columns(2)
+
+    col1.metric("Total Products", len(products))
+    col2.metric("Total Units Sold", get_total_sales_quantity())
+
+
+# ---------------- FOOTER ----------------
+
+st.sidebar.divider()
+st.sidebar.caption("StockSense AI | Inventory Intelligence")
+st.sidebar.caption("Forecasts are estimates based on recorded sales.")
